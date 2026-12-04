@@ -1,150 +1,328 @@
 #!/bin/bash
+# macfan - iMac19,1 Lüftersteuerung mit GPU/CPU-gewichteter logarithmischer Kurve
+#
+# Ziel: applesmc-hwmon-ABI ab Linux 7.3 (hwmon_device_register_with_info)
+#   pwm1_enable   1 = manuell, 2 = SMC-Automatik (0 lehnt der Kernel mit EINVAL ab!)
+#   fan1_target   Soll-Drehzahl (rw)
+#   fan1_min      rw
+#   fan1_max      read-only (0444)
+#
+#   macfan             Daemon starten
+#   macfan --restore   Lüfter an die SMC-Automatik zurückgeben (für ExecStopPost)
+
+set -u
 export LC_ALL=C
 
-# hwmon-Verzeichnis des applesmc anhand des Namens finden (Nummer ändert sich pro Boot)
-HW=""
-for d in /sys/class/hwmon/hwmon*; do
-    if [ "$(cat "$d/name" 2>/dev/null)" = "applesmc" ]; then
-        HW="$d"
-        break
-    fi
-done
-if [ -z "$HW" ]; then
-    logger -t macfan "applesmc hwmon nicht gefunden, Abbruch."
-    exit 1
-fi
-
-# Temperatursensoren per Label (SMC-Key), Fallback auf Nummer.
-# Label sind case-sensitiv: TG0d (temp25) != TG0D (temp19)
-CPU_LABEL="TCXc"
+# ---------------------------------------------------------
+# CONFIG (muss zu macfan-tray.py passen: Labels, Gewichte, Temperaturen)
+# ---------------------------------------------------------
+CPU_LABEL="TCXc"            # Labels sind case-sensitiv: TG0d (temp25) != TG0D (temp19)
 GPU_LABEL="TG0d"
-CPU_FALLBACK="$HW/temp17_input"
-GPU_FALLBACK="$HW/temp25_input"
+CPU_FALLBACK="temp17_input"
+GPU_FALLBACK="temp25_input"
+
+MIN_FAN=1200
+MAX_FAN=3500
+# Ab Linux 7.3 ist fan1_max read-only.
+# 1 = MAX_FAN auch oberhalb von fan1_max versuchen; lehnt der Kernel das ab,
+#     wird automatisch auf fan1_max begrenzt (und die Kurve darauf neu skaliert)
+# 0 = MAX_FAN von vornherein auf fan1_max begrenzen
+FORCE_MAX=1
+
+MIN_TEMP=50
+MAX_TEMP=75
+
+# Gewichte in Prozent (40 = 0.4, 70 = 0.7)
+CPU_WEIGHT=40
+GPU_WEIGHT=60
+
+K=0.12                      # Aggressivität der logarithmischen Kurve
+HYSTERESIS=10               # RPM-Differenz, ab der neu geschrieben wird
+INTERVAL="${MACFAN_INTERVAL:-2}"
+MAX_WRITE_FAILS=5           # so viele Schreibfehler in Folge -> SMC-Automatik, Exit 1
+VERBOSE=0                   # 1 = jeden Durchlauf loggen
+
+HWMON_ROOT="${MACFAN_HWMON_ROOT:-/sys/class/hwmon}"
+LEGACY_DIR="/sys/devices/platform/applesmc.768"
+
+# ---------------------------------------------------------
+# HELFER (ohne fork: nur Shell-Builtins im Dauerbetrieb)
+# ---------------------------------------------------------
+log() {
+    if [ -n "${MACFAN_STDERR:-}" ]; then
+        echo "macfan: $*" >&2
+    else
+        logger -t macfan -- "$*" 2>/dev/null || echo "macfan: $*" >&2
+    fi
+}
+
+die() { log "$*"; exit 1; }
+
+# Ganzzahl aus Datei lesen -> REPLY_INT; Rückgabe 1 bei Fehler/Müll
+read_int() {
+    local v
+    { read -r v < "$1"; } 2>/dev/null || return 1
+    [[ $v =~ ^-?[0-9]+$ ]] || return 1
+    REPLY_INT=$v
+}
+
+# hwmon-Verzeichnis des applesmc per Name finden (Nummer ändert sich pro Boot)
+find_hwmon() {
+    local d name
+    for d in "$HWMON_ROOT"/hwmon*; do
+        [ -r "$d/name" ] || continue
+        { read -r name < "$d/name"; } 2>/dev/null || continue
+        if [ "$name" = "applesmc" ]; then
+            HW="$d"
+            return 0
+        fi
+    done
+    return 1
+}
 
 find_temp() {
-    local label="$1" fallback="$2" f
+    local label="$1" fallback="$2" f name
     for f in "$HW"/temp*_label; do
-        if [ "$(cat "$f" 2>/dev/null)" = "$label" ]; then
+        [ -r "$f" ] || continue
+        { read -r name < "$f"; } 2>/dev/null || continue
+        if [ "$name" = "$label" ]; then
             echo "${f%_label}_input"
             return
         fi
     done
-    echo "$fallback"
+    echo "$HW/$fallback"
 }
 
-CPU_TEMP=$(find_temp "$CPU_LABEL" "$CPU_FALLBACK")
-GPU_TEMP=$(find_temp "$GPU_LABEL" "$GPU_FALLBACK")
+resolve_paths() {
+    find_hwmon || return 1
+    CPU_TEMP=$(find_temp "$CPU_LABEL" "$CPU_FALLBACK")
+    GPU_TEMP=$(find_temp "$GPU_LABEL" "$GPU_FALLBACK")
+    FAN_TARGET="$HW/fan1_target"
+    FAN_ENABLE="$HW/pwm1_enable"
+    FAN_MIN_FILE="$HW/fan1_min"
+    FAN_MAX_FILE="$HW/fan1_max"
+    return 0
+}
 
-# Lüfter-Dateien
-FAN_TARGET="$HW/fan1_target"
-FAN_ENABLE="$HW/pwm1_enable"
-FAN_MIN_FILE="$HW/fan1_min"
+# SMC-Automatik: 2. Eine 0 würde ab 7.3 mit EINVAL abgelehnt und den Lüfter
+# im manuellen Modus festhalten - deshalb mehrfach versuchen und Ergebnis prüfen.
+restore_auto() {
+    local _
+    for _ in 1 2 3; do
+        if { echo 2 > "$FAN_ENABLE"; } 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    return 1
+}
 
-# Fan curve parameters
-MIN_FAN=1200
-MAX_FAN=4000
+# Lüfterkurve einmalig vorberechnen (eine Zeile pro ganzzahliger Temperatur)
+# TABLE[i] = RPM bei gewichteter Temperatur MIN_TEMP + i
+build_table() {
+    local out
+    out=$(awk -v mint="$MIN_TEMP" -v maxt="$MAX_TEMP" \
+              -v minf="$MIN_FAN" -v maxf="$MAX_FAN" -v k="$K" '
+        BEGIN {
+            rng = maxt - mint
+            scale = (maxf - minf) / log(1 + k * rng)
+            for (t = mint; t <= maxt; t++) {
+                if (t <= mint)      f = minf
+                else if (t >= maxt) f = maxf
+                else                f = minf + log(1 + k * (t - mint)) * scale
+                printf "%d\n", f + 0.5
+            }
+        }') || return 1
+    mapfile -t TABLE <<< "$out"
+    [ "${#TABLE[@]}" -eq $((MAX_TEMP - MIN_TEMP + 1)) ]
+}
 
-# Ab Linux 7.3 ist fan1_max read-only.
-# 1 = MAX_FAN auch dann verwenden, wenn es über fan1_max liegt
-# 0 = MAX_FAN auf fan1_max begrenzen
-FORCE_MAX=1
+# Ziel schreiben. Lehnt der Kernel einen Wert oberhalb fan1_max ab, wird auf
+# fan1_max zurückgefallen und die Kurve dauerhaft darauf begrenzt.
+# Erfolg -> APPLIED = tatsächlich geschriebener Wert
+set_fan() {
+    local rpm="$1"
+    if { echo "$rpm" > "$FAN_TARGET"; } 2>/dev/null; then
+        APPLIED=$rpm
+        return 0
+    fi
+    if [ "$rpm" -gt "$HW_MAX" ] && { echo "$HW_MAX" > "$FAN_TARGET"; } 2>/dev/null; then
+        log "Kernel lehnt $rpm RPM ab (fan1_max=$HW_MAX), begrenze Kurve auf $HW_MAX."
+        MAX_FAN=$HW_MAX
+        build_table || log "Kurve konnte nicht neu berechnet werden."
+        APPLIED=$HW_MAX
+        return 0
+    fi
+    return 1
+}
 
-# Hardware-Grenzen einlesen
-HW_MIN=$(cat "$FAN_MIN_FILE")
-HW_MAX=$(cat "$HW/fan1_max")
-ORIG_MIN=$HW_MIN
+# Nach Suspend/Resume o. ä. kann die SMC den manuellen Modus verlieren
+check_manual() {
+    local m
+    { read -r m < "$FAN_ENABLE"; } 2>/dev/null || return 0
+    if [ "$m" != "1" ]; then
+        log "pwm1_enable=$m statt 1, stelle manuellen Modus wieder her."
+        if { echo 1 > "$FAN_ENABLE"; } 2>/dev/null; then
+            LAST_FAN=0
+        else
+            FAILS=$((FAILS + 1))
+        fi
+    fi
+}
+
+cleanup() {
+    if [ "${ACTIVE:-0}" -eq 1 ]; then
+        if restore_auto; then
+            log "MacFan beendet, Lüfter wieder auf SMC-Automatik."
+        else
+            log "FEHLER: pwm1_enable konnte nicht auf 2 gesetzt werden - Lüfter bleibt manuell!"
+        fi
+        if [ "$MIN_CHANGED" -eq 1 ]; then
+            { echo "$ORIG_MIN" > "$FAN_MIN_FILE"; } 2>/dev/null \
+                && log "fan1_min wieder auf $ORIG_MIN gesetzt."
+        fi
+    fi
+}
+
+# ---------------------------------------------------------
+# START
+# ---------------------------------------------------------
+ACTIVE=0
 MIN_CHANGED=0
+
+if [ "${1:-}" = "--restore" ]; then
+    resolve_paths || die "applesmc hwmon nicht gefunden."
+    restore_auto || die "pwm1_enable konnte nicht auf 2 gesetzt werden."
+    log "Lüfter auf SMC-Automatik zurückgesetzt (--restore)."
+    exit 0
+fi
+
+resolve_paths || die "applesmc hwmon nicht gefunden, Abbruch."
+
+# ABI-Check: neues Layout ab Linux 7.3 vorhanden und beschreibbar?
+if [ ! -e "$FAN_TARGET" ] || [ ! -e "$FAN_ENABLE" ]; then
+    if [ -e "$LEGACY_DIR/fan1_output" ]; then
+        die "Altes applesmc-Layout (Kernel < 7.3, fan1_output/fan1_manual) - dieses macfan braucht Linux 7.3+."
+    fi
+    die "fan1_target/pwm1_enable fehlen in $HW - kein unterstütztes applesmc-Layout."
+fi
+if [ ! -w "$FAN_TARGET" ] || [ ! -w "$FAN_ENABLE" ]; then
+    die "fan1_target/pwm1_enable nicht beschreibbar (root? Kernel-Backport mit 0444?)."
+fi
+
+read_int "$FAN_MIN_FILE" || die "fan1_min nicht lesbar."
+HW_MIN=$REPLY_INT
+read_int "$FAN_MAX_FILE" || die "fan1_max nicht lesbar."
+HW_MAX=$REPLY_INT
+ORIG_MIN=$HW_MIN
 
 # Max
 if [ "$MAX_FAN" -gt "$HW_MAX" ]; then
     if [ "$FORCE_MAX" -eq 1 ]; then
-        logger -t macfan "MAX_FAN $MAX_FAN liegt über fan1_max $HW_MAX, schreibe trotzdem."
+        log "MAX_FAN $MAX_FAN liegt über fan1_max $HW_MAX, versuche es trotzdem (Fallback auf $HW_MAX bei Ablehnung)."
     else
-        logger -t macfan "MAX_FAN $MAX_FAN liegt über fan1_max $HW_MAX, begrenze auf $HW_MAX."
+        log "MAX_FAN $MAX_FAN liegt über fan1_max $HW_MAX, begrenze auf $HW_MAX."
         MAX_FAN=$HW_MAX
     fi
 fi
 
-# Min: fan1_min ist schreibbar -> nur absenken, wenn Hardware-Minimum höher liegt
+# Konfiguration prüfen, bevor irgendetwas am Lüfter verändert wird
+[ "$MIN_FAN" -lt "$MAX_FAN" ]   || die "Ungültige Konfiguration: MIN_FAN ($MIN_FAN) >= MAX_FAN ($MAX_FAN)."
+[ "$MIN_TEMP" -lt "$MAX_TEMP" ] || die "Ungültige Konfiguration: MIN_TEMP >= MAX_TEMP."
+command -v awk >/dev/null       || die "awk fehlt."
+
+# Min: fan1_min ist schreibbar -> nur absenken, wenn das Hardware-Minimum höher liegt
 if [ "$MIN_FAN" -lt "$HW_MIN" ]; then
-    if echo "$MIN_FAN" > "$FAN_MIN_FILE" 2>/dev/null; then
+    if { echo "$MIN_FAN" > "$FAN_MIN_FILE"; } 2>/dev/null; then
         MIN_CHANGED=1
-        logger -t macfan "fan1_min von $HW_MIN auf $MIN_FAN gesetzt."
+        log "fan1_min von $HW_MIN auf $MIN_FAN gesetzt."
     else
-        logger -t macfan "fan1_min nicht schreibbar, nutze Hardware-Minimum $HW_MIN."
+        log "fan1_min nicht schreibbar, nutze Hardware-Minimum $HW_MIN."
         MIN_FAN=$HW_MIN
     fi
 fi
 
-# Temperature range for smooth ramp
-MIN_TEMP=40
-MAX_TEMP=65
+# Nach dem Min-Fallback (fan1_min nicht schreibbar) erneut prüfen
+[ "$MIN_FAN" -lt "$MAX_FAN" ]   || die "Hardware-Minimum $MIN_FAN >= MAX_FAN $MAX_FAN, Abbruch."
+build_table                     || die "Lüfterkurve konnte nicht berechnet werden."
 
-# Weighting
-GPU_WEIGHT=0.7
-CPU_WEIGHT=0.4
-
-# Logarithmic curve aggressiveness
-K=0.12
-
-HYSTERESIS=10
-LAST_FAN=0
-
-# Beim Beenden zurück auf SMC-Automatik (2) und ursprüngliches Minimum
-cleanup() {
-    echo 2 > "$FAN_ENABLE"
-    [ "$MIN_CHANGED" -eq 1 ] && echo "$ORIG_MIN" > "$FAN_MIN_FILE" 2>/dev/null
-    logger -t macfan "MacFan beendet, Lüfter wieder auf Automatik (fan1_min=$ORIG_MIN)."
-}
+# Ab hier ist der Lüfter in unserer Hand: bei jedem Exit zurück auf Automatik
+ACTIVE=1
 trap cleanup EXIT
-trap 'exit 0' INT TERM
+trap 'exit 0' INT TERM HUP
 
-# Manuellen Modus aktivieren
-echo 1 > "$FAN_ENABLE" || { logger -t macfan "pwm1_enable nicht schreibbar"; exit 1; }
+{ echo 1 > "$FAN_ENABLE"; } 2>/dev/null || die "pwm1_enable nicht schreibbar."
 
-logger -t macfan "$(date '+%d.%m.%Y %H:%M:%S') MacFan started (CPU=$CPU_TEMP GPU=$GPU_TEMP, MIN=$MIN_FAN MAX=$MAX_FAN, HW_MIN=$HW_MIN HW_MAX=$HW_MAX) with GPU-weighted logarithmic fan curve."
+log "MacFan gestartet ($HW; CPU=$CPU_TEMP GPU=$GPU_TEMP; MIN=$MIN_FAN MAX=$MAX_FAN; HW_MIN=$HW_MIN HW_MAX=$HW_MAX) mit GPU-gewichteter logarithmischer Kurve."
 
-while true; do
-    RAW_CPU=$(cat "$CPU_TEMP")
-    RAW_GPU=$(cat "$GPU_TEMP")
+# ---------------------------------------------------------
+# HAUPTSCHLEIFE
+# ---------------------------------------------------------
+LAST_FAN=0
+LAST_MODE=""
+FAILS=0
+SENSOR_BAD=0
 
-    CPU=$((RAW_CPU / 1000))
-    GPU=$((RAW_GPU / 1000))
+while :; do
+    CPU=""
+    GPU=""
+    if read_int "$CPU_TEMP"; then CPU=$((REPLY_INT / 1000)); fi
+    if read_int "$GPU_TEMP"; then GPU=$((REPLY_INT / 1000)); fi
 
-    # Weighted temperature
-    TEMP=$(printf "%.0f" "$(echo "$CPU * $CPU_WEIGHT + $GPU * $GPU_WEIGHT" | bc -l)")
-
-    # Logarithmic fan curve
-    if [ "$TEMP" -le "$MIN_TEMP" ]; then
-        MODE="IDLE"
-        FAN=$MIN_FAN
-
-    elif [ "$TEMP" -ge "$MAX_TEMP" ]; then
-        MODE="LOAD"
-        FAN=$MAX_FAN
-
+    if [ -z "$CPU" ] || [ -z "$GPU" ]; then
+        # Fail-safe: ohne Messwert lieber laut als heiß
+        if [ "$SENSOR_BAD" -eq 0 ]; then
+            log "Temperatursensor nicht lesbar (CPU='${CPU}' GPU='${GPU}'), Lüfter auf Maximum."
+        fi
+        SENSOR_BAD=1
+        TEMP="?"
+        MODE="FAILSAFE"
+        FAN=${TABLE[$((MAX_TEMP - MIN_TEMP))]}
+        resolve_paths   # hwmonN könnte sich nach Modul-Reload geändert haben
     else
-        MODE="LOG"
-        X=$(echo "$TEMP - $MIN_TEMP" | bc -l)
-        RANGE=$(echo "$MAX_TEMP - $MIN_TEMP" | bc -l)
-        SCALE=$(echo "($MAX_FAN - $MIN_FAN) / l(1 + $K * $RANGE)" | bc -l)
-        FAN_FLOAT=$(echo "$MIN_FAN + l(1 + $K * $X) * $SCALE" | bc -l)
-        FAN=$(printf "%.0f" "$FAN_FLOAT")
-    fi
-
-    # Log every tick
-    logger -t macfan "$(date '+%d.%m.%Y %H:%M:%S') Temps: CPU=${CPU}°C GPU=${GPU}°C WGT=${TEMP}°C MODE=${MODE} FAN=${FAN}"
-
-    # Hysteresis
-    DIFF=$(( FAN - LAST_FAN ))
-    if [ "${DIFF#-}" -gt "$HYSTERESIS" ]; then
-        if echo "$FAN" > "$FAN_TARGET" 2>/dev/null; then
-            LAST_FAN=$FAN
-            logger -t macfan "$(date '+%d.%m.%Y %H:%M:%S') Fan set to ${FAN} RPM (MODE=${MODE})"
+        if [ "$SENSOR_BAD" -eq 1 ]; then
+            log "Temperatursensoren wieder lesbar."
+            SENSOR_BAD=0
+        fi
+        # gewichtete Temperatur, kaufmännisch gerundet, reine Integer-Arithmetik
+        TEMP=$(( (CPU * CPU_WEIGHT + GPU * GPU_WEIGHT + 50) / 100 ))
+        if [ "$TEMP" -le "$MIN_TEMP" ]; then
+            MODE="IDLE"
+            FAN=${TABLE[0]}
+        elif [ "$TEMP" -ge "$MAX_TEMP" ]; then
+            MODE="LOAD"
+            FAN=${TABLE[$((MAX_TEMP - MIN_TEMP))]}
         else
-            logger -t macfan "Schreiben von ${FAN} RPM nach fan1_target fehlgeschlagen."
+            MODE="LOG"
+            FAN=${TABLE[$((TEMP - MIN_TEMP))]}
         fi
     fi
 
-    sleep 2
+    [ "$VERBOSE" -eq 1 ] && log "Temps: CPU=${CPU}°C GPU=${GPU}°C WGT=${TEMP}°C MODE=${MODE} FAN=${FAN}"
+
+    check_manual
+
+    # Hysterese
+    DIFF=$((FAN - LAST_FAN))
+    if [ "${DIFF#-}" -gt "$HYSTERESIS" ]; then
+        if set_fan "$FAN"; then
+            FAILS=0
+            LAST_FAN=$APPLIED
+            log "Fan auf ${APPLIED} RPM (MODE=${MODE} CPU=${CPU}°C GPU=${GPU}°C WGT=${TEMP}°C)"
+        else
+            FAILS=$((FAILS + 1))
+            log "Schreiben von ${FAN} RPM nach fan1_target fehlgeschlagen ($FAILS/$MAX_WRITE_FAILS)."
+        fi
+    elif [ "$MODE" != "$LAST_MODE" ]; then
+        log "Modus ${MODE} (CPU=${CPU}°C GPU=${GPU}°C WGT=${TEMP}°C FAN=${LAST_FAN})"
+    fi
+    LAST_MODE=$MODE
+
+    if [ "$FAILS" -ge "$MAX_WRITE_FAILS" ]; then
+        die "Zu viele Schreibfehler in Folge, gebe Lüfter an die SMC-Automatik zurück."
+    fi
+
+    # sleep im Hintergrund + wait: SIGTERM wird sofort statt erst nach dem Sleep behandelt
+    sleep "$INTERVAL" &
+    wait $! 2>/dev/null
 done
