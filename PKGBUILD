@@ -1,7 +1,7 @@
 # Maintainer: DerNoli
 
 pkgname=imac_fancontrol
-pkgver=2.0
+pkgver=3.0
 pkgrel=3
 pkgdesc="Mac Fan Tray + Fan Daemon for Linux for 7.3 kernel"
 arch=('any')
