@@ -6,19 +6,32 @@
 # die Kurve aus macfan nachzurechnen - so passt die Anzeige auch dann, wenn
 # der Kernel Werte oberhalb von fan1_max (read-only ab 7.3) begrenzt.
 #
-# Muss zu macfan passen: Labels, Gewichte, MIN_TEMP, MAX_TEMP.
+# Muss zu macfan passen: Labels, Gewichte, COOL_BELOW, HOT_FROM.
+#
+# Icon-Anzeige:
+#   - Füllhöhe  : gewichtete Temperatur (ICON_MIN_TEMP .. ICON_MAX_TEMP)
+#   - Füllfarbe : Hitzegrad (HEAT_LEVELS, 6 Stufen blau -> grün -> gelb ->
+#                 orange -> rot -> magenta)
+#   - Skalenstriche rechts: so viele leuchten in Stufenfarbe, wie der Hitzegrad hoch ist
+#   - Pfeil links: Temperatur steigt (▲) bzw. fällt (▼) spürbar
+#   - Stufe "Kritisch": Füllung blinkt
+# Abfrage: schnell (ACTIVE_MS), solange sich etwas tut oder es warm ist,
+# sonst sparsam (IDLE_MS). Das Icon wird nur neu gezeichnet, wenn sich etwas ändert.
 
 import sys
 import os
 import glob
+import time
 import signal
 import subprocess
 import configparser
 import xml.etree.ElementTree as ET
+from collections import deque
 
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
-from PyQt6.QtGui import QIcon, QPixmap, QPainter, QPainterPath, QColor, QPen, QGuiApplication
-from PyQt6.QtCore import QTimer, Qt, QRectF
+from PyQt6.QtGui import (QIcon, QPixmap, QPainter, QPainterPath, QColor, QPen,
+                         QPolygonF, QGuiApplication)
+from PyQt6.QtCore import QTimer, Qt, QRectF, QPointF
 
 # ---------------------------------------------------------
 # CONFIG (muss zu macfan passen)
@@ -28,22 +41,51 @@ GPU_LABEL = "TG0d"
 CPU_FALLBACK = "temp17_input"
 GPU_FALLBACK = "temp25_input"
 
-MIN_TEMP = 40
-MAX_TEMP = 65
-
 # Gewichte in Prozent (40 = 0.4, 70 = 0.7), identisch zu macfan
 CPU_WEIGHT = 40
 GPU_WEIGHT = 70
 
-# Profil-Anzeige (gewichtete Temperatur)
+# Profil-Anzeige (gewichtete Temperatur), identisch zu macfan
 COOL_BELOW = 45
 HOT_FROM = 70
 
-UPDATE_MS = 2000
 HWMON_ROOT = os.environ.get("MACFAN_HWMON_ROOT", "/sys/class/hwmon")
 
-# Icon: wie fein der Füllstand abgestuft wird (Anzahl Schritte)
-ICON_STEPS = 24
+# ---------------------------------------------------------
+# CONFIG (nur Anzeige)
+# ---------------------------------------------------------
+# Hitzegrade: (ab gewichteter Temperatur in °C, Name, RGB) - aufsteigend sortiert.
+# Beliebig anpassbar; die Skalenstriche im Icon passen sich der Stufenzahl an.
+# "Heiß" beginnt bewusst bei HOT_FROM, "Kühl" endet bei COOL_BELOW.
+HEAT_LEVELS = [
+    (0,  "Kühl",     (66, 165, 245)),    # blau
+    (45, "Normal",   (67, 190, 90)),     # grün
+    (52, "Warm",     (250, 215, 40)),    # gelb
+    (60, "Erhöht",   (255, 150, 30)),    # orange
+    (70, "Heiß",     (235, 60, 50)),     # rot
+    (80, "Kritisch", (190, 30, 120)),    # magenta, blinkt
+]
+LEVEL_HYST = 1                  # °C Hysterese beim Abkühlen (verhindert Flackern an Grenzen)
+BLINK_ALT = (255, 235, 235)     # Wechselfarbe beim Blinken (Stufe "Kritisch")
+BLINK_MS = 500
+
+# Füllhöhe des Thermometers
+ICON_MIN_TEMP = 35              # darunter: Kugel gefüllt, Röhre leer
+ICON_MAX_TEMP = 85              # darüber: Röhre voll
+
+# Benachrichtigungen: nur noch bei "Kritisch", und höchstens alle NOTIFY_COOLDOWN_S Sekunden.
+# Profilwechsel (COOL/NORMAL/HOT) werden nicht mehr gemeldet - das Icon zeigt sie ohnehin.
+NOTIFY_CRITICAL = True
+NOTIFY_COOLDOWN_S = 600
+
+# Abfrageintervalle
+IDLE_MS = 1000                  # alles ruhig und kühl
+ACTIVE_MS = 500                 # Temperatur ändert sich oder Stufe >= ACTIVE_FROM_LEVEL
+ACTIVE_FROM_LEVEL = 3           # Index in HEAT_LEVELS (3 = "Erhöht")
+
+# Trendpfeil: Änderung >= TREND_DELTA °C innerhalb TREND_WINDOW_S Sekunden
+TREND_WINDOW_S = 10.0
+TREND_DELTA = 2
 
 
 # ---------------------------------------------------------
@@ -88,23 +130,37 @@ def weighted_temp(cpu, gpu):
 
 
 # ---------------------------------------------------------
+# HITZEGRADE
+# ---------------------------------------------------------
+def heat_level(weighted, prev=None):
+    """Index in HEAT_LEVELS zur gewichteten Temperatur.
+    Mit Hysterese: Zurückschalten erst LEVEL_HYST °C unter der Stufengrenze."""
+    lvl = 0
+    for i, (start, _name, _rgb) in enumerate(HEAT_LEVELS):
+        if weighted >= start:
+            lvl = i
+    if prev is not None and lvl < prev and weighted >= HEAT_LEVELS[prev][0] - LEVEL_HYST:
+        lvl = prev
+    return lvl
+
+
+def is_critical(level):
+    return level is not None and level == len(HEAT_LEVELS) - 1
+
+
+# ---------------------------------------------------------
 # DYNAMIC THERMOMETER ICON
 # ---------------------------------------------------------
 def temp_fraction(weighted):
-    """Gewichtete Temperatur auf 0.0 .. 1.0 abbilden (MIN_TEMP .. MAX_TEMP)."""
-    frac = (weighted - MIN_TEMP) / (MAX_TEMP - MIN_TEMP)
+    """Gewichtete Temperatur auf 0.0 .. 1.0 abbilden (ICON_MIN_TEMP .. ICON_MAX_TEMP)."""
+    frac = (weighted - ICON_MIN_TEMP) / (ICON_MAX_TEMP - ICON_MIN_TEMP)
     return max(0.0, min(1.0, frac))
 
 
-def fill_color(frac):
-    """Grün (kalt) -> Gelb -> Rot (heiß)."""
-    hue = int(round(120 * (1.0 - frac)))
-    return QColor.fromHsv(hue, 220, 235)
-
-
-def build_icon(frac, dark):
-    """Thermometer zeichnen; die Füllung steigt mit der Temperatur.
-    frac=None: kein Messwert -> leeres Thermometer."""
+def build_icon(weighted, level, trend, alt, dark):
+    """Thermometer zeichnen.
+    weighted/level = None: kein Messwert -> leeres Thermometer ohne Farbe.
+    trend: +1 steigt, -1 fällt, 0 stabil.  alt: Wechselfarbe (Blinkphase)."""
     size = 64
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
@@ -112,6 +168,9 @@ def build_icon(frac, dark):
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     outline = QColor(235, 235, 235) if dark else QColor(55, 55, 55)
+    color = None
+    if level is not None:
+        color = QColor(*(BLINK_ALT if alt else HEAT_LEVELS[level][2]))
 
     # Außenform: Röhre + Kugel
     outer = QPainterPath()
@@ -125,15 +184,15 @@ def build_icon(frac, dark):
     inner.addEllipse(QRectF(24, 42, 16, 16))
     inner = inner.simplified()
 
-    if frac is not None:
-        # Füllung: Kugel immer gefüllt, Röhre steigt mit frac
+    if weighted is not None and color is not None:
+        # Füllung: Kugel immer gefüllt, Röhre steigt mit der Temperatur
         level_empty = 46.0   # Oberkante der Kugel
         level_full = 8.0     # Oberkante der Röhre
-        level_y = level_empty - frac * (level_empty - level_full)
+        level_y = level_empty - temp_fraction(weighted) * (level_empty - level_full)
         p.save()
         p.setClipPath(inner)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(fill_color(frac))
+        p.setBrush(color)
         p.drawRect(QRectF(0, level_y, size, size - level_y))
         p.restore()
 
@@ -145,13 +204,42 @@ def build_icon(frac, dark):
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawPath(outer)
 
-    # Skalenstriche rechts der Röhre
-    tick_pen = QPen(outline)
-    tick_pen.setWidthF(3.0)
-    tick_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(tick_pen)
-    for y in (12, 22, 32):
-        p.drawLine(46, y, 54, y)
+    # Skalenstriche rechts: von unten nach oben so viele farbig, wie der Hitzegrad hoch ist
+    n_ticks = len(HEAT_LEVELS) - 1
+    lit = level if level is not None else 0
+    step = 36.0 / max(1, n_ticks - 1)
+    for i in range(n_ticks):
+        y = 44.0 - i * step
+        a, b = QPointF(50, y), QPointF(58, y)
+        if i < lit:
+            border = QPen(outline)          # dunkle/helle Kante, damit Gelb auf Hell lesbar bleibt
+            border.setWidthF(5.0)
+            border.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(border)
+            p.drawLine(a, b)
+            core = QPen(color)
+            core.setWidthF(2.6)
+            core.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(core)
+            p.drawLine(a, b)
+        else:
+            dim = QColor(outline)
+            dim.setAlpha(90)
+            tick = QPen(dim)
+            tick.setWidthF(3.0)
+            tick.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(tick)
+            p.drawLine(a, b)
+
+    # Trendpfeil links der Röhre
+    if trend:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(outline)
+        if trend > 0:
+            pts = [QPointF(3, 25), QPointF(15, 25), QPointF(9, 11)]
+        else:
+            pts = [QPointF(3, 11), QPointF(15, 11), QPointF(9, 25)]
+        p.drawPolygon(QPolygonF(pts))
 
     p.end()
     return QIcon(pm)
@@ -282,6 +370,10 @@ class ThemeDetector:
 # ---------------------------------------------------------
 # MAIN APP
 # ---------------------------------------------------------
+TREND_TEXT = {1: "▲ steigt", -1: "▼ fällt", 0: "● stabil"}
+TREND_SYM = {1: "▲", -1: "▼", 0: ""}
+
+
 class MacFanTray:
     def __init__(self):
         self.app = QApplication(sys.argv)
@@ -312,13 +404,22 @@ class MacFanTray:
         self.tray = QSystemTrayIcon()
         self.tray.setContextMenu(self.menu)
 
+        # Anzeigezustand
         self.icon_cache = {}
         self.last_icon_key = None
-        self.last_mode = None
+        self.last_notify = None         # monotonic-Zeit der letzten Meldung
+        self.cur_weighted = None
+        self.level = None
+        self.trend_dir = 0
+        self.history = deque()          # (monotonic-Zeit, gewichtete Temperatur)
+        self.blink_alt = False
+
+        self.blink_timer = QTimer()
+        self.blink_timer.timeout.connect(self.on_blink)
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.update)
-        self.timer.start(UPDATE_MS)
+        self.timer.start(IDLE_MS)
         self.update()                 # setzt das erste Icon ...
         self.tray.setVisible(True)    # ... bevor der Tray sichtbar wird
 
@@ -334,25 +435,58 @@ class MacFanTray:
         """hwmonN kann sich nach Modul-Reload ändern - Name prüfen, nicht nur Existenz."""
         return bool(self.hw) and read_str(os.path.join(self.hw, "name")) == "applesmc"
 
-    def set_fill_icon(self, weighted):
-        """Icon setzen; neu zeichnen nur, wenn sich Stufe oder Theme ändern.
-        weighted=None: kein Messwert."""
+    # --- Icon -------------------------------------------------
+    def apply_icon(self):
+        """Icon setzen; neu zeichnen nur, wenn sich Füllstand, Stufe, Trend, Blinkphase
+        oder Theme ändern."""
         dark = self.theme.is_dark()
-        step = None if weighted is None else int(round(temp_fraction(weighted) * ICON_STEPS))
-        key = (step, dark)
+        w = None
+        if self.cur_weighted is not None:
+            w = max(ICON_MIN_TEMP, min(ICON_MAX_TEMP, self.cur_weighted))
+        alt = self.blink_alt and is_critical(self.level)
+        key = (w, self.level, self.trend_dir, alt, dark)
         if key == self.last_icon_key:
             return
         if key not in self.icon_cache:
-            frac = None if step is None else step / ICON_STEPS
-            self.icon_cache[key] = build_icon(frac, dark)
+            if len(self.icon_cache) > 400:      # Speicher begrenzen
+                self.icon_cache.clear()
+            self.icon_cache[key] = build_icon(w, self.level, self.trend_dir, alt, dark)
         self.tray.setIcon(self.icon_cache[key])
         self.last_icon_key = key
 
+    def on_blink(self):
+        self.blink_alt = not self.blink_alt
+        self.apply_icon()
+
+    def update_blink(self):
+        if is_critical(self.level):
+            if not self.blink_timer.isActive():
+                self.blink_alt = True
+                self.blink_timer.start(BLINK_MS)
+        elif self.blink_timer.isActive():
+            self.blink_timer.stop()
+            self.blink_alt = False
+
+    def set_interval(self, ms):
+        if self.timer.interval() != ms:
+            self.timer.setInterval(ms)
+
+    def reset_state(self):
+        """Kein Messwert: nichts anzeigen, was wie 'kalt' aussieht."""
+        self.cur_weighted = None
+        self.level = None
+        self.trend_dir = 0
+        self.history.clear()
+        self.update_blink()
+        self.apply_icon()
+        self.set_interval(IDLE_MS)
+
+    # --- Update -----------------------------------------------
     def update(self):
         if not self.hw_valid():
             self.resolve_paths()
         if not self.hw:
-            self.set_fill_icon(None)
+            self.reset_state()
             self.info_action.setText("applesmc hwmon nicht gefunden")
             self.tray.setToolTip("applesmc hwmon nicht gefunden")
             return
@@ -369,8 +503,7 @@ class MacFanTray:
         target_txt = f"{target} RPM" if target is not None else "?"
 
         if cpu_raw is None or gpu_raw is None:
-            # Kein Messwert: nichts anzeigen, was wie 'kalt' aussieht
-            self.set_fill_icon(None)
+            self.reset_state()
             text = f"Sensor nicht lesbar | Fan: {fan_txt} | {ctrl}"
             self.info_action.setText(text)
             self.tray.setToolTip(text.replace(" | ", "\n"))
@@ -380,27 +513,49 @@ class MacFanTray:
         gpu = gpu_raw // 1000
         weighted = weighted_temp(cpu, gpu)
 
-        self.set_fill_icon(weighted)
+        # Trend über ein gleitendes Zeitfenster
+        now = time.monotonic()
+        self.history.append((now, weighted))
+        while now - self.history[0][0] > TREND_WINDOW_S:
+            self.history.popleft()
+        delta = weighted - self.history[0][1]
+        self.trend_dir = 1 if delta >= TREND_DELTA else -1 if delta <= -TREND_DELTA else 0
+
+        prev_level = self.level
+        self.level = heat_level(weighted, prev_level)
+        self.cur_weighted = weighted
+        level_name = HEAT_LEVELS[self.level][1]
+
+        self.update_blink()
+        self.apply_icon()
+
+        # Schnell abfragen, solange etwas passiert oder es warm ist
+        active = self.level >= ACTIVE_FROM_LEVEL or delta != 0
+        self.set_interval(ACTIVE_MS if active else IDLE_MS)
 
         mode = "COOL" if weighted < COOL_BELOW else "NORMAL" if weighted < HOT_FROM else "HOT"
 
+        head = f"{level_name} {TREND_SYM[self.trend_dir]}".strip()
         self.info_action.setText(
-            f"CPU: {cpu}°C | GPU: {gpu}°C | Fan: {fan_txt} | Target: {target_txt} | {mode} | {ctrl}"
+            f"{head} | CPU: {cpu}°C | GPU: {gpu}°C | Fan: {fan_txt} | "
+            f"Target: {target_txt} | {mode} | {ctrl}"
         )
         self.tray.setToolTip(
-            f"CPU: {cpu}°C\nGPU: {gpu}°C\nFan: {fan_txt}\nTarget: {target_txt}\n"
+            f"Hitzegrad: {level_name} ({TREND_TEXT[self.trend_dir]})\n"
+            f"CPU: {cpu}°C\nGPU: {gpu}°C\nGewichtet: {weighted}°C\n"
+            f"Fan: {fan_txt}\nTarget: {target_txt}\n"
             f"Mode: {mode}\nSteuerung: {ctrl}"
         )
 
-        if mode != self.last_mode:
-            if self.last_mode is not None:
-                self.tray.showMessage(
-                    "MacFanTray",
-                    f"Profil gewechselt: {mode}\nCPU {cpu}°C | GPU {gpu}°C | Fan {fan_txt} | Ziel {target_txt}",
-                    QSystemTrayIcon.MessageIcon.Information,
-                    4000
-                )
-            self.last_mode = mode
+        if (NOTIFY_CRITICAL and is_critical(self.level) and not is_critical(prev_level)
+                and (self.last_notify is None or now - self.last_notify >= NOTIFY_COOLDOWN_S)):
+            self.last_notify = now
+            self.tray.showMessage(
+                "MacFanTray",
+                f"Kritische Temperatur: {weighted}°C\nCPU {cpu}°C | GPU {gpu}°C | Fan {fan_txt}",
+                QSystemTrayIcon.MessageIcon.Warning,
+                6000
+            )
 
     def run(self):
         sys.exit(self.app.exec())
